@@ -160,3 +160,95 @@ heroku config:unset KEY -a my-app         # remove one
 | Script blocked: "running scripts is disabled" | Execution policy — see step 4. |
 | Vars pushed but dashboard looks empty | Dashboard rendering issue — hard reload / incognito; verify with `heroku config -a my-app`. |
 | App breaks after pushing vars | You probably pushed dev values (`NODE_ENV=development`, `PORT`, localhost URLs). Fix with `heroku config:set NODE_ENV=production -a my-app` and `heroku config:unset PORT ... -a my-app`. |
+
+## BONUS: Run local bun scripts against the production (Heroku) database
+
+Useful when data files (CSVs, fixtures) exist only on your machine, or the script
+isn't part of the deployed slug. The trick is pointing `DATABASE_URL` at production
+for one shell session — but your DB connection code must get SSL right first.
+
+### 1. Make your connection code SSL-aware (once per project)
+
+Heroku Postgres **requires SSL**; local Postgres usually speaks plaintext. Don't gate
+SSL on `NODE_ENV` — it breaks the moment that var isn't set. Decide from the
+`DATABASE_URL` host instead, so every script works against any database unchanged.
+
+**`src/db/ssl.ts`** — single source of truth:
+
+```ts
+// SSL decided by the DATABASE_URL host — never NODE_ENV.
+// Managed Postgres (Heroku, RDS, Neon) requires SSL; localhost doesn't.
+// Set DB_SSL=false to force it off for a remote plaintext DB.
+const dbUrl = process.env.DATABASE_URL ?? "";
+
+export const isLocalDatabase =
+  dbUrl === "" || /@(localhost|127\.0\.0\.1|\[::1\])[:/]/.test(dbUrl);
+
+export const sslConfig =
+  process.env.DB_SSL === "false" || isLocalDatabase
+    ? false
+    : { rejectUnauthorized: false };
+```
+
+Use it in **every** place a client is created (example: postgres.js):
+
+```ts
+import postgres from "postgres";
+import { sslConfig } from "./ssl";
+
+const sql = postgres(process.env.DATABASE_URL!, {
+  max: 1,
+  ssl: sslConfig,
+});
+```
+
+If the project uses drizzle-kit, mirror it in `drizzle.config.ts` (drizzle-kit only
+accepts `ssl` on the host/port credentials form, not with `url`):
+
+```ts
+import { defineConfig } from "drizzle-kit";
+import { isLocalDatabase } from "./src/db/ssl";
+
+const remoteCredentials = () => {
+  const url = new URL(process.env.DATABASE_URL!);
+  return {
+    host: url.hostname,
+    port: Number(url.port) || 5432,
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    database: url.pathname.slice(1),
+    ssl: { rejectUnauthorized: false },
+  };
+};
+
+export default defineConfig({
+  // ...schema, out, dialect...
+  dbCredentials: isLocalDatabase
+    ? { url: process.env.DATABASE_URL! }
+    : remoteCredentials(),
+});
+```
+
+### 2. Point the shell at production and run
+
+```powershell
+# Session-only: nothing is saved anywhere
+$env:DATABASE_URL = heroku config:get DATABASE_URL -a your-app-name
+
+# Run any db script — SSL switches on automatically (host isn't localhost)
+bun run db:seed:public
+
+# IMPORTANT: point back at local when done
+$env:DATABASE_URL = $null
+```
+
+### ⚠️ Safety notes
+
+- **This is the real production database.** Take a backup first:
+  ```powershell
+  heroku pg:backups:capture -a your-app-name
+  ```
+- The env var only lives in the current PowerShell window — close it or `$null` it
+  and you're back on local.
+- Guard destructive scripts (truncates, resets) so they refuse to run against a
+  non-local host unless an explicit override flag is set.
